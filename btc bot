@@ -1,0 +1,458 @@
+"""
+⚡ BTC 5-min Polymarket – Optimal Paper Trader
+════════════════════════════════════════════════════════════════════
+Kräver: pip install websockets aiohttp
+════════════════════════════════════════════════════════════════════
+
+SETTINGS-LOGIK (varför dessa värden):
+
+  FAST_WINDOW  150ms  Fångar initial spike INNAN Polymarket reprices.
+                      Polymarket lag är ~200-600ms → vi måste detektera
+                      rörelsen på under 150ms för att ha edge.
+
+  FAST_MOVE    $3.00  Filtrerar tick-noise. $2.50 ger ~40% falska signaler
+                      från normal spread-bounce. $3.00 = riktig impuls.
+
+  SLOW_WINDOW  1.0s   Sekundär bekräftelse för starkare momentum.
+  SLOW_MOVE    $9.00  $9 på 1s = ~0.011% av BTC-pris, stark rörelse.
+
+  MIN_ODDS     0.20   Under 20¢ = marknaden tror nästan säkert nej.
+                      Utan edge mot konsensus är det lotteri.
+
+  MAX_ODDS     0.80   Över 80¢ = för liten upside (~$2.50 på $10).
+                      Sweet spot för R:R är 35–65¢.
+
+  MIN_EDGE     0.08   Kräver 8¢ edge vs fair value. Polymarket-fees
+                      är ~1% + spread, edge måste överstiga detta ordentligt.
+
+  MIN_SECS_LEFT 60    Skippa sista 60s av 5-min fönster. Outcome är
+                      nästan bestämt → odds är "rätt" men ingen edge kvar
+                      eftersom rörelsen redan är inprisad.
+
+  COOLDOWN     12s    Förhindrar re-entry på samma momentum-move.
+════════════════════════════════════════════════════════════════════
+"""
+
+import asyncio
+import json
+import math
+import time
+from collections import deque
+from datetime import datetime, timezone
+
+import aiohttp
+import websockets
+
+# ─── Streams & endpoints ─────────────────────────────────────────────────────
+BINANCE_WS  = "wss://stream.binance.com:9443/ws/btcusdt@aggTrade"
+POLY_WS     = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
+GAMMA_URL   = "https://gamma-api.polymarket.com/events/slug/{slug}"
+
+# ─── Signal-parametrar ───────────────────────────────────────────────────────
+FAST_WINDOW    = 0.15     # 150ms
+FAST_MOVE      = 3.00     # $3 rörelse → fast signal
+SLOW_WINDOW    = 1.00     # 1s
+SLOW_MOVE      = 9.00     # $9 rörelse → momentum signal
+MIN_ODDS       = 0.20
+MAX_ODDS       = 0.80
+MIN_EDGE       = 0.08     # Fair-value edge minimum
+USDC_AMOUNT    = 10.0
+COOLDOWN_SEC   = 12.0
+MIN_SECS_LEFT  = 60       # Skippa om < 60s kvar i fönstret
+BTC_5MIN_VOL   = 22.0     # Uppskattad BTC volatilitet per 5min-fönster ($)
+
+# ─── ANSI ────────────────────────────────────────────────────────────────────
+G    = "\033[92m"
+R    = "\033[91m"
+Y    = "\033[93m"
+C    = "\033[96m"
+W    = "\033[97m"
+DIM  = "\033[2m"
+RST  = "\033[0m"
+BOLD = "\033[1m"
+
+# ─── Delat tillstånd ─────────────────────────────────────────────────────────
+market      = {"UP": "", "DOWN": "", "end_ts": 0, "start_btc": None, "start_ts": 0}
+poly_prices = {"UP": 0.0, "DOWN": 0.0}
+price_buf   = deque()          # (timestamp, price)
+last_signal = 0.0
+
+# Statistik
+stats = {
+    "signals": 0,
+    "skipped_odds": 0,
+    "skipped_edge": 0,
+    "skipped_time": 0,
+    "total_usdc": 0.0,
+    "total_edge": 0.0,
+    "outcomes": [],            # {"side", "odds", "edge", "resolved", "pnl"}
+}
+
+
+# ─── Fair Value ──────────────────────────────────────────────────────────────
+
+def fair_value(side: str, btc_now: float, secs_remaining: float) -> float:
+    """
+    Enkel normal-approximation: hur sannolikt är det att BTC slutar
+    upp/ner givet nuvarande pris och tid kvar?
+
+    Modell: P(slutar upp) = Φ(move_so_far / (vol * sqrt(t_left/t_total)))
+    där Φ approximeras med sigmoid.
+    """
+    start_btc = market["start_btc"]
+    if start_btc is None or secs_remaining <= 0:
+        return 0.5
+
+    t_total    = 300.0
+    t_elapsed  = t_total - secs_remaining
+    if t_elapsed <= 0:
+        return 0.5
+
+    move_so_far    = btc_now - start_btc
+    vol_remaining  = BTC_5MIN_VOL * math.sqrt(max(secs_remaining, 1) / t_total)
+
+    if vol_remaining < 0.01:
+        return 1.0 if move_so_far >= 0 else 0.0
+
+    z   = move_so_far / vol_remaining
+    fv  = 1.0 / (1.0 + math.exp(-1.7 * z))   # logistisk approx av Φ
+
+    return round(fv, 3) if side == "UP" else round(1 - fv, 3)
+
+
+# ─── Market-hämtning ─────────────────────────────────────────────────────────
+
+async def fetch_market(session: aiohttp.ClientSession, btc_now: float) -> bool:
+    now        = int(time.time())
+    candidates = [
+        (now // 300) * 300,
+        (now // 300) * 300 + 300,
+        (now // 300) * 300 - 300,
+    ]
+    for ts in candidates:
+        slug = f"btc-updown-5m-{ts}"
+        try:
+            async with session.get(
+                GAMMA_URL.format(slug=slug),
+                timeout=aiohttp.ClientTimeout(total=3),
+            ) as r:
+                if r.status != 200:
+                    continue
+                data   = await r.json(content_type=None)
+                mkts   = data.get("markets", [])
+                if not mkts:
+                    continue
+                m = mkts[0]
+                if m.get("closed") or not m.get("acceptingOrders", True):
+                    continue
+
+                token_ids = json.loads(m["clobTokenIds"])
+                outcomes  = json.loads(m["outcomes"])
+                up_idx    = outcomes.index("Up")
+                dn_idx    = outcomes.index("Down")
+
+                end_dt    = datetime.fromisoformat(
+                    m["endDate"].replace("Z", "+00:00")
+                )
+                end_unix  = end_dt.timestamp()
+                secs_left = end_unix - time.time()
+
+                # Sätt window-start BTC-pris om nytt fönster
+                if market["end_ts"] != end_unix:
+                    market["start_btc"] = btc_now
+                    market["start_ts"]  = time.time()
+                    market["end_ts"]    = end_unix
+
+                market["UP"]   = token_ids[up_idx]
+                market["DOWN"] = token_ids[dn_idx]
+
+                window_str = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%H:%M")
+                end_str    = end_dt.astimezone().strftime("%H:%M:%S")
+                print(
+                    f"\n{C}{'─'*60}{RST}\n"
+                    f"{BOLD}📋 Market laddad{RST}  {slug}\n"
+                    f"   Fönster start : {window_str} UTC  |  "
+                    f"Slutar : {end_str}  ({secs_left:.0f}s)\n"
+                    f"   BTC vid start : ${btc_now:,.2f}\n"
+                    f"{C}{'─'*60}{RST}\n"
+                )
+                return True
+        except Exception:
+            continue
+
+    print(f"{Y}⚠️  Ingen aktiv BTC 5-min market{RST}")
+    return False
+
+
+async def market_refresher():
+    """Uppdaterar market automatiskt vid varje nytt 5-min fönster."""
+    conn    = aiohttp.TCPConnector(keepalive_timeout=30)
+    session = aiohttp.ClientSession(connector=conn)
+    btc_ref = [83000.0]   # initial placeholder, uppdateras via closure
+
+    async def _refresh():
+        prices = [p for _, p in price_buf]
+        btc    = prices[-1] if prices else btc_ref[0]
+        await fetch_market(session, btc)
+
+    await _refresh()
+
+    while True:
+        now           = time.time()
+        next_boundary = ((int(now) // 300) + 1) * 300
+        wait          = (next_boundary - now) + 4
+        await asyncio.sleep(wait)
+        await _refresh()
+
+
+# ─── Polymarket live-priser ──────────────────────────────────────────────────
+
+async def poly_listener():
+    while True:
+        try:
+            async with websockets.connect(
+                POLY_WS, ping_interval=20, ping_timeout=10
+            ) as ws:
+                up, dn = market["UP"], market["DOWN"]
+                if up and dn:
+                    await ws.send(json.dumps({
+                        "type": "subscribe",
+                        "assets_ids": [up, dn],
+                        "event_types": ["price_change"],
+                    }))
+                print(f"{G}🔌 Polymarket WS ansluten{RST}")
+
+                async for raw in ws:
+                    try:
+                        data    = json.loads(raw)
+                        changes = data.get("price_changes") or (
+                            [data] if "asset_id" in data else []
+                        )
+                        for ch in changes:
+                            asset = ch.get("asset_id", "")
+                            price = float(ch.get("price", 0))
+                            if asset == market["UP"]:
+                                poly_prices["UP"]   = price
+                            elif asset == market["DOWN"]:
+                                poly_prices["DOWN"] = price
+                    except Exception:
+                        pass
+        except Exception as e:
+            await asyncio.sleep(2)
+
+
+# ─── Hjälpfunktion: rendera signal ───────────────────────────────────────────
+
+def render_signal(
+    side: str,
+    signal_type: str,
+    move: float,
+    btc: float,
+    poly_p: float,
+    fv: float,
+    edge: float,
+    secs_left: float,
+):
+    color     = G if side == "UP" else R
+    arrow     = "↑" if side == "UP" else "↓"
+    shares    = USDC_AMOUNT / poly_p
+    max_win   = shares - USDC_AMOUNT
+    ts        = time.strftime("%H:%M:%S")
+    pct_thru  = max(0, (300 - secs_left) / 300 * 100)
+
+    print(f"\n{color}{'═'*60}{RST}")
+    print(f"{BOLD}{color}[{ts}]  {signal_type}  {side} {arrow}{RST}")
+    print(f"{color}{'─'*60}{RST}")
+    print(f"  BTC rörelse   : {color}${move:+.2f}{RST}  →  ${btc:,.2f}")
+    print(f"  Poly-odds     : {BOLD}{poly_p*100:.1f}¢{RST}")
+    print(f"  Fair value    : {fv*100:.1f}¢")
+    print(f"  Edge          : {G if edge>0 else R}{edge*100:+.1f}¢{RST}")
+    print(f"  Fönster       : {pct_thru:.0f}% klart  ({secs_left:.0f}s kvar)")
+    print(f"{color}{'─'*60}{RST}")
+    print(f"  Simulerat     : ${USDC_AMOUNT:.0f} USDC")
+    print(f"  Andelar       : {shares:.2f}")
+    print(f"  Max vinst     : {G}+${max_win:.2f}  (+{max_win/USDC_AMOUNT*100:.0f}%){RST}")
+    print(f"  Max förlust   : {R}-${USDC_AMOUNT:.2f}  (-100%){RST}")
+    print(f"{color}{'═'*60}{RST}\n")
+
+    stats["signals"]    += 1
+    stats["total_usdc"] += USDC_AMOUNT
+    stats["total_edge"] += edge
+    stats["outcomes"].append({
+        "ts": ts, "side": side, "btc": btc,
+        "odds": poly_p, "fv": fv, "edge": edge,
+    })
+
+
+# ─── Binance + signallogik ───────────────────────────────────────────────────
+
+async def binance_listener():
+    global last_signal
+
+    while True:
+        try:
+            async with websockets.connect(
+                BINANCE_WS,
+                ping_interval=20,
+                ping_timeout=10,
+                max_size=2**16,
+            ) as ws:
+                print(f"{G}✅ Binance WS ansluten{RST}")
+
+                async for raw in ws:
+                    data  = json.loads(raw)
+                    price = float(data["p"])
+                    now   = time.time()
+
+                    price_buf.append((now, price))
+
+                    # Rensa utanför slow-fönstret (behåll max 1s)
+                    while price_buf and now - price_buf[0][0] > SLOW_WINDOW + 0.1:
+                        price_buf.popleft()
+
+                    if len(price_buf) < 2:
+                        continue
+                    if now - last_signal < COOLDOWN_SEC:
+                        continue
+                    if not market["UP"]:
+                        continue
+
+                    # ── Tidskontroll ──────────────────────────────────────
+                    secs_left = market["end_ts"] - now
+                    if secs_left < MIN_SECS_LEFT:
+                        continue
+                    if secs_left <= 0:
+                        continue
+
+                    # ── Fast signal (150ms) ───────────────────────────────
+                    fast_prices = [p for t, p in price_buf if now - t <= FAST_WINDOW]
+                    slow_prices = [p for t, p in price_buf if now - t <= SLOW_WINDOW]
+
+                    fast_move   = (max(fast_prices) - min(fast_prices)) if len(fast_prices) > 1 else 0
+                    slow_move   = (max(slow_prices) - min(slow_prices)) if len(slow_prices) > 1 else 0
+
+                    signal_type = None
+                    move_used   = 0.0
+
+                    if fast_move >= FAST_MOVE:
+                        signal_type = f"⚡ FAST  ({FAST_WINDOW*1000:.0f}ms)"
+                        move_used   = fast_move
+                        ref_prices  = fast_prices
+                    elif slow_move >= SLOW_MOVE:
+                        signal_type = f"🌊 MOMENTUM  (1s)"
+                        move_used   = slow_move
+                        ref_prices  = slow_prices
+                    else:
+                        continue
+
+                    direction = ref_prices[-1] - ref_prices[0]
+                    side      = "UP" if direction > 0 else "DOWN"
+                    poly_p    = poly_prices[side]
+
+                    # ── Odds-filter ───────────────────────────────────────
+                    if poly_p <= MIN_ODDS or poly_p >= MAX_ODDS:
+                        stats["skipped_odds"] += 1
+                        color = G if side == "UP" else R
+                        print(
+                            f"{DIM}[{time.strftime('%H:%M:%S')}] "
+                            f"Signal {side} ${move_used:.2f} | "
+                            f"{color}odds {poly_p*100:.1f}¢{RST}{DIM} – utanför range{RST}"
+                        )
+                        price_buf.clear()
+                        continue
+
+                    # ── Fair value & edge ─────────────────────────────────
+                    fv   = fair_value(side, price, secs_left)
+                    edge = fv - poly_p
+
+                    if edge < MIN_EDGE:
+                        stats["skipped_edge"] += 1
+                        print(
+                            f"{DIM}[{time.strftime('%H:%M:%S')}] "
+                            f"Signal {side} ${move_used:.2f} | "
+                            f"odds {poly_p*100:.1f}¢  fv {fv*100:.1f}¢  "
+                            f"edge {edge*100:+.1f}¢ – för liten edge{RST}"
+                        )
+                        price_buf.clear()
+                        continue
+
+                    # ── Tidskontroll (extra logg) ─────────────────────────
+                    # (redan filtrerat ovan, men för tydlighet)
+
+                    # ── 🎯 Signal godkänd ─────────────────────────────────
+                    last_signal = now
+                    render_signal(side, signal_type, move_used, price, poly_p, fv, edge, secs_left)
+                    price_buf.clear()
+
+        except Exception as e:
+            print(f"{Y}Binance WS fel: {e} – återansluter...{RST}")
+            await asyncio.sleep(1)
+
+
+# ─── Sammanfattning ───────────────────────────────────────────────────────────
+
+def print_summary():
+    n = stats["signals"]
+    print(f"\n{BOLD}{'═'*60}")
+    print(f"  PAPER TRADING SAMMANFATTNING")
+    print(f"{'═'*60}{RST}")
+
+    if n == 0:
+        print("  Inga signaler under sessionen.\n")
+        return
+
+    avg_odds = sum(o["odds"] for o in stats["outcomes"]) / n
+    avg_edge = stats["total_edge"] / n
+    avg_fv   = sum(o["fv"] for o in stats["outcomes"]) / n
+
+    print(f"\n  Signaler        : {n}")
+    print(f"  Skippade (odds) : {stats['skipped_odds']}")
+    print(f"  Skippade (edge) : {stats['skipped_edge']}")
+    print(f"  Totalt riskerat : ${stats['total_usdc']:.0f} USDC (simulerat)\n")
+    print(f"  Snitt odds      : {avg_odds*100:.1f}¢")
+    print(f"  Snitt fair val  : {avg_fv*100:.1f}¢")
+    print(f"  Snitt edge      : {G if avg_edge>0 else R}{avg_edge*100:+.1f}¢{RST}\n")
+
+    print(f"  {'TID':<10} {'SIDE':<5} {'BTC':>10}  {'ODDS':>6}  {'FV':>6}  {'EDGE':>6}")
+    print(f"  {'─'*52}")
+    for o in stats["outcomes"]:
+        ec    = G if o["edge"] > 0 else R
+        side_c = G if o["side"] == "UP" else R
+        print(
+            f"  {o['ts']:<10} "
+            f"{side_c}{o['side']:<5}{RST} "
+            f"${o['btc']:>10,.2f}  "
+            f"{o['odds']*100:>5.1f}¢  "
+            f"{o['fv']*100:>5.1f}¢  "
+            f"{ec}{o['edge']*100:>+5.1f}¢{RST}"
+        )
+
+    print(f"\n{BOLD}{'═'*60}{RST}\n")
+
+
+# ─── Main ────────────────────────────────────────────────────────────────────
+
+async def main():
+    print(f"\n{BOLD}{C}⚡ BTC 5-min Polymarket Paper Trader{RST}")
+    print(f"{C}{'─'*60}{RST}")
+    print(f"  Fast trigger  : ${FAST_MOVE} på {FAST_WINDOW*1000:.0f}ms")
+    print(f"  Slow trigger  : ${SLOW_MOVE} på {SLOW_WINDOW*1000:.0f}ms")
+    print(f"  Odds range    : {MIN_ODDS*100:.0f}¢ – {MAX_ODDS*100:.0f}¢")
+    print(f"  Min edge      : {MIN_EDGE*100:.0f}¢ vs fair value")
+    print(f"  Cooldown      : {COOLDOWN_SEC:.0f}s")
+    print(f"  Min tid kvar  : {MIN_SECS_LEFT}s i fönstret")
+    print(f"  Simulerat     : ${USDC_AMOUNT:.0f} USDC / trade")
+    print(f"{C}{'─'*60}{RST}\n")
+
+    await asyncio.gather(
+        market_refresher(),
+        poly_listener(),
+        binance_listener(),
+    )
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print_summary()
